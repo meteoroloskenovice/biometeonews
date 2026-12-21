@@ -1323,7 +1323,14 @@ document.addEventListener('DOMContentLoaded',()=>{
    LOCAL STORAGE
 ============================================================ */
 
+/* Both copies of the site share ONE article file: biometeonews2/articles.json */
+function pinDataSource(){
+  Object.assign(STATE.settings,{ghOwner:'meteoroloskenovice',ghRepo:'biometeonews2',ghBranch:'main',ghFilePath:'articles.json'});
+}
+
 function loadLocalState(){
+
+  pinDataSource();
 
   try{
 
@@ -1342,6 +1349,7 @@ function loadLocalState(){
       STATE.articles=JSON.parse(a);
     }
 
+    pinDataSource();
     migrateCats();
 
   }catch(e){
@@ -2604,13 +2612,55 @@ function filterCategory(cat,el){
    LOAD ARTICLES
 ============================================================ */
 
-async function loadArticles(){
+/* Fresh copy straight from the repository (GitHub Pages lags behind commits) */
+async function loadFromGitHubApi(){
 
   const{ghOwner,ghRepo,ghFilePath,ghBranch,ghToken}=STATE.settings;
 
+  if(!ghOwner||!ghRepo||!ghToken)return false;
+
   try{
 
-    const r=await fetch(ghFilePath||'articles.json',{cache:'no-store'});
+    const r=await fetch(
+      `https://api.github.com/repos/${ghOwner}/${ghRepo}/contents/${ghFilePath}?ref=${ghBranch||'main'}`,
+      {
+        cache:'no-store',
+        headers:{
+          Authorization:`token ${ghToken}`,
+          Accept:'application/vnd.github.raw+json'
+        }
+      }
+    );
+
+    if(!r.ok)return false;
+
+    const j=await r.json();
+
+    setArticles(j.articles||j,j.categories,j.config);
+
+    return true;
+
+  }catch(e){
+    return false;
+  }
+
+}
+
+
+async function loadArticles(){
+
+  const{ghOwner,ghRepo,ghFilePath,ghBranch}=STATE.settings;
+
+  if(await loadFromGitHubApi()){
+    renderHero();
+    renderArticles();
+    renderSidebar();
+    return;
+  }
+
+  try{
+
+    const r=await fetch('/biometeonews2/articles.json',{cache:'no-store'});
 
     if(r.ok){
 
@@ -2647,36 +2697,6 @@ async function loadArticles(){
         renderSidebar();
 
         return;
-
-      }
-
-    }catch(e){}
-
-  }
-
-  if(ghOwner&&ghRepo&&ghFilePath&&ghToken){
-
-    try{
-
-      const r=await fetch(
-        `https://api.github.com/repos/${ghOwner}/${ghRepo}/contents/${ghFilePath}?ref=${ghBranch||'main'}`,
-        {
-          headers:{
-            Authorization:`token ${ghToken}`,
-            Accept:'application/vnd.github.v3+json'
-          }
-        }
-      );
-
-      if(r.ok){
-
-        const j=await r.json();
-
-        const decoded=decodeURIComponent(escape(atob(j.content.replace(/\s/g,''))));
-
-        const parsed=JSON.parse(decoded);
-
-        setArticles(parsed.articles||[],parsed.categories,parsed.config);
 
       }
 
@@ -2726,11 +2746,14 @@ async function saveToGitHub(){
 
   let sha=null;
 
+  STATE.ghError='';
+
   try{
 
     const r=await fetch(
       `https://api.github.com/repos/${ghOwner}/${ghRepo}/contents/${ghFilePath}?ref=${ghBranch||'main'}`,
       {
+        cache:'no-store',
         headers:{
           Authorization:`token ${ghToken}`,
           Accept:'application/vnd.github.v3+json'
@@ -2775,6 +2798,12 @@ async function saveToGitHub(){
       body:JSON.stringify(body)
     }
   );
+
+  if(!res.ok){
+    let msg='';
+    try{msg=(await res.json()).message||''}catch(e){}
+    STATE.ghError=`${res.status} ${msg}`.trim();
+  }
 
   return res.ok;
 
@@ -4255,6 +4284,10 @@ async function saveArticle(){
   };
 
 
+  /* take over changes made elsewhere before writing the whole list */
+  await loadFromGitHubApi();
+
+
   if(editingId){
 
     const idx=STATE.articles.findIndex(a=>a.id===parseInt(editingId));
@@ -4284,14 +4317,24 @@ async function saveArticle(){
   btn.disabled=false;
   btn.innerHTML=origText;
 
-  closeModal('editorModal');
+  const{ghToken,ghOwner,ghRepo}=STATE.settings;
+  const configured=!!(ghToken&&ghOwner&&ghRepo);
 
   renderHero();
   renderArticles();
   renderSidebar();
 
+  if(!ghOk&&configured){
+    /* keep the editor open so nothing gets lost; retry updates the same article */
+    document.getElementById('editingId').value=article.id;
+    toast('NOT published! GitHub error: '+(STATE.ghError||'no connection'),'error');
+    return;
+  }
+
+  closeModal('editorModal');
+
   toast(
-    ghOk?'Article published to GitHub! ✓':'Saved locally (GitHub not configured)',
+    ghOk?'Article published to GitHub! ✓ (visible to visitors in 1–2 min)':'NOT published: GitHub is not configured in Settings.',
     ghOk?'success':'error'
   );
 
@@ -4308,12 +4351,16 @@ function confirmDelete(id){
 
   document.getElementById('btnConfirmDelete').onclick=async()=>{
 
+    await loadFromGitHubApi();
+
     STATE.articles=STATE.articles.filter(a=>a.id!==id);
 
     saveLocalState();
 
+    let ok=false;
+
     try{
-      await saveToGitHub();
+      ok=await saveToGitHub();
     }catch(e){}
 
     closeModal('confirmModal');
@@ -4326,7 +4373,10 @@ function confirmDelete(id){
       closeReader();
     }
 
-    toast('Article deleted.','success');
+    toast(
+      ok?'Article deleted.':'NOT deleted on GitHub! '+(STATE.ghError||''),
+      ok?'success':'error'
+    );
 
   };
 
@@ -4425,6 +4475,7 @@ function saveSettings(){
   STATE.settings.ghBranch=document.getElementById('ghBranch').value.trim()||'main';
   STATE.settings.ghFilePath=document.getElementById('ghFilePath').value.trim()||'articles.json';
   STATE.settings.translateKey=document.getElementById('translateKey').value.trim();
+  pinDataSource();
 
   saveLocalState();
 
